@@ -33,7 +33,7 @@ from datetime import datetime, timedelta
 
 import requests
 
-logger = logging.getLogger("prettylazylibwrapper.backends")
+logger = logging.getLogger("pretty-book-search.backends")
 
 
 def _normalize(s):

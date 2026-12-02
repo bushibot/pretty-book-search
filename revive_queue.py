@@ -25,7 +25,7 @@ import sqlite3
 import sys
 from datetime import datetime
 
-DB = "/data/prettylazylibwrapper.db"
+from settings import LOCAL_DB_PATH as DB
 WATCHLIST_STARTED = "2026-08-29"
 QUEUEABLE = ("expired", "dormant")
 

@@ -1,4 +1,4 @@
-# LazyLibrarian configuration for PrettyLazyLibWrapper
+# LazyLibrarian configuration for Pretty Book Search (optional legacy backend)
 
 This app is a front-end for LazyLibrarian. LL does the searching, downloading and
 filing; the wrapper only presents it. So a correct LL configuration matters as

@@ -1,4 +1,6 @@
-# PrettyLazyLibWrapper
+# Pretty Book Search
+
+*(Formerly PrettyLazyLibWrapper - renamed 2026-12-01 since it no longer depends on LazyLibrarian. Old GitHub links redirect here; existing installs keep their data, see [Upgrading from PrettyLazyLibWrapper](#upgrading-from-prettylazylibwrapper).)*
 
 A friendlier frontend for [LazyLibrarian](https://gitlab.com/LazyLibrarian/LazyLibrarian)
 or [Shelfarr](https://shelfarr.org): a clean, family-friendly book/audiobook
@@ -92,10 +94,10 @@ Add this repo as a template source in Unraid: **Docker → Add Container →
 Template repositories**, add:
 
 ```
-https://github.com/bushibot/prettylazylibwrapper
+https://github.com/bushibot/pretty-book-search
 ```
 
-Then install "PrettyLazyLibWrapper" from the Apps tab. Fill in your chosen
+Then install "pretty-book-search" from the Apps tab. Fill in your chosen
 backend's fields at minimum; everything else can be configured later from
 `/config`, including switching `BACKEND` itself.
 
@@ -103,8 +105,8 @@ backend's fields at minimum; everything else can be configured later from
 
 ```yaml
 services:
-  prettylazylibwrapper:
-    image: ghcr.io/bushibot/prettylazylibwrapper:latest
+  pretty-book-search:
+    image: ghcr.io/bushibot/pretty-book-search:latest
     ports:
       - "80:80"
     volumes:
@@ -199,3 +201,14 @@ Settings, not here.)
 ## License
 
 MIT
+
+## Upgrading from PrettyLazyLibWrapper
+
+Point the container at `ghcr.io/bushibot/pretty-book-search:latest` (the old
+image name stops getting updates) and keep the same `/data` mount. An existing
+`/data/prettylazylibwrapper.db` is picked up automatically - nothing to
+migrate. Fresh installs create `/data/pretty-book-search.db` instead.
+
+`ABB_BASE` now takes a comma-separated list of mirrors. If yours is still the
+old single `https://audiobookbay.lu` (that domain died 2026-12-01), replace it
+on `/config` with e.g. `http://audiobookbay.is,http://audiobookbay.fi,http://audiobookbay.se`.

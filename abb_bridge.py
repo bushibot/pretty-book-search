@@ -64,6 +64,43 @@ HEALTH_CACHE_TTL = 120  # seconds - a real connectivity check on every poll woul
 _health_cache: dict = {"status": "unknown", "checked_at": None, "detail": ""}
 
 
+# ABB_BASE may list several mirrors, comma-separated, in order of preference.
+# ABB loses domains without warning (audiobookbay.lu went NXDOMAIN worldwide
+# 2026-12-01 while the site itself kept running on .is/.fi/.se), so a single
+# hardcoded domain turns into a silent all-day outage. fetch() fails over to
+# the next mirror on a network-level failure and remembers whichever answered.
+# Links in ABB's own pages still hardcode dead domains, so every ABB URL is
+# re-pointed at the active mirror before it's used.
+ABB_HOST_RE = re.compile(r"^https?://(?:www\.)?(?:the)?audiobookbay\.[a-z]{2,}", re.I)
+_active = {"base": None}
+
+
+def abb_mirrors() -> list[str]:
+    return [m.strip().rstrip("/") for m in (cfg.ABB_BASE or "").split(",") if m.strip()]
+
+
+def abb_base() -> str:
+    mirrors = abb_mirrors()
+    return _active["base"] if _active["base"] in mirrors else (mirrors[0] if mirrors else "")
+
+
+def rebase(url: str) -> str:
+    """Point any ABB-domain (or site-relative) URL at the active mirror."""
+    if url.startswith("/"):
+        return abb_base() + url
+    return ABB_HOST_RE.sub(abb_base(), url, count=1)
+
+
+def _mirror_failure(e: Exception) -> bool:
+    """True if the failure says 'this domain is unusable' rather than 'this
+    page has a problem' - only these trigger failover to the next mirror."""
+    if isinstance(e, (requests.ConnectionError, requests.Timeout)):
+        return True  # includes DNS failure, ProxyError (proxy can't resolve/reach), SSLError
+    if isinstance(e, requests.HTTPError) and e.response is not None:
+        return e.response.status_code >= 500 or e.response.status_code in (401, 403)
+    return False
+
+
 def _proxies():
     """Some ISPs (confirmed: Comcast) silently block audiobookbay.lu outright -
     routing through an HTTP proxy (e.g. a VPN sidecar) works around that. Empty
@@ -79,12 +116,11 @@ def check_abb_health() -> dict:
     if _health_cache["checked_at"] and now - _health_cache["checked_at"] < HEALTH_CACHE_TTL:
         return _health_cache
     try:
-        _throttle()
-        r = requests.get(cfg.ABB_BASE + "/", headers=HEADERS, timeout=10, proxies=_proxies())
-        r.raise_for_status()
+        fetch(abb_base() + "/", timeout=10)
         _health_cache.update(status="ok", detail="")
     except Exception as e:
         _health_cache.update(status="down", detail=str(e))
+    _health_cache["base"] = abb_base()
     _health_cache["checked_at"] = now
     return _health_cache
 
@@ -114,13 +150,38 @@ def _throttle():
         _last_request_at = time.time()
 
 
-def fetch(url: str) -> tuple[str, str]:
+def fetch(url: str, timeout: int = 20) -> tuple[str, str]:
     """Returns (html, final_url) - final_url lets callers detect when ABB
-    silently redirected a search away from the results page."""
-    _throttle()
-    r = requests.get(url, headers=HEADERS, timeout=20, proxies=_proxies())
-    r.raise_for_status()
-    return r.text, r.url
+    silently redirected a search away from the results page.
+
+    ABB URLs are tried on the active mirror first, then each other configured
+    mirror in turn if the domain itself is unusable (see _mirror_failure)."""
+    path = ABB_HOST_RE.sub("", url, count=1)
+    if path == url:  # not an ABB URL - no failover
+        _throttle()
+        r = requests.get(url, headers=HEADERS, timeout=timeout, proxies=_proxies())
+        r.raise_for_status()
+        return r.text, r.url
+    current = abb_base()
+    order = [current] + [m for m in abb_mirrors() if m != current]
+    last_err = None
+    for base in order:
+        _throttle()
+        try:
+            r = requests.get(base + path, headers=HEADERS, timeout=timeout, proxies=_proxies())
+            r.raise_for_status()
+        except Exception as e:
+            if not _mirror_failure(e):
+                raise
+            log.warning("ABB mirror %s unusable (%s), trying next", base, type(e).__name__)
+            last_err = e
+            continue
+        if base != _active["base"]:
+            if _active["base"]:
+                log.warning("ABB failed over %s -> %s", _active["base"], base)
+            _active["base"] = base
+        return r.text, r.url
+    raise last_err
 
 
 def search_abb(query: str, limit: int = 25) -> list[dict]:
@@ -131,9 +192,9 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
     if is_search:
         # ABB's search silently redirects to the homepage for queries
         # containing uppercase letters - lowercase everything sent to it.
-        url = f"{cfg.ABB_BASE}/?s={urllib.parse.quote_plus(query.lower())}"
+        url = f"{abb_base()}/?s={urllib.parse.quote_plus(query.lower())}"
     else:
-        url = cfg.ABB_BASE + "/"
+        url = abb_base() + "/"
     html, final_url = fetch(url)
     if is_search and "?s=" not in final_url:
         # ABB silently bounced the search back to the homepage instead of
@@ -145,7 +206,9 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
     results = []
     seen = set()
     for a in soup.select('a[href*="/abss/"]'):
-        href = a.get("href", "")
+        # ABB's pages mix the live mirror with dead hardcoded domains, so the
+        # same book appears under several hosts - dedupe after re-pointing.
+        href = rebase(a.get("href", ""))
         if not href or href in seen:
             continue
         # skip nav/pagination links that aren't real book pages
@@ -155,7 +218,7 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
         if not title:
             continue
         seen.add(href)
-        results.append({"title": title, "url": href if href.startswith("http") else cfg.ABB_BASE + href})
+        results.append({"title": title, "url": href})
         if len(results) >= limit:
             break
     return results
@@ -164,6 +227,7 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
 def parse_detail(url: str) -> dict | None:
     """Fetch a book detail page and extract hash/trackers/size. Cached briefly."""
     now = time.time()
+    url = rebase(url)
     cached = _detail_cache.get(url)
     if cached and now - cached[0] < CACHE_TTL:
         return cached[1]
@@ -389,7 +453,7 @@ def api(
 @app.get("/health")
 def health():
     """Reports this bridge's own liveness, not the upstream site - use
-    /source-status for whether audiobookbay.lu itself is reachable."""
+    /source-status for whether AudioBookBay itself is reachable."""
     return {"status": "ok"}
 
 

@@ -27,17 +27,17 @@ from abb_bridge import app as abb_app
 from backends import get_backend, get_backend_by_name
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("prettylazylibwrapper")
+logger = logging.getLogger("pretty-book-search")
 
 LL_DB_PATH = os.environ.get("LL_DB_PATH", "/ll-db/lazylibrarian.db")  # mounted read-write
-LOCAL_DB_PATH = os.environ.get("LOCAL_DB_PATH", "/data/prettylazylibwrapper.db")
+from settings import LOCAL_DB_PATH  # noqa: E402 - one source of truth for the db path
 COVER_CACHE_DIR = os.environ.get("COVER_CACHE_DIR", "/data/cover_cache")
 
 EVERYONE_TAG = "Everyone"
 
 AUDIBLE_API = "https://api.audible.com/1.0/catalog/products"
 
-app = FastAPI(title="PrettyLazyLibWrapper")
+app = FastAPI(title="Pretty Book Search")
 app.mount("/abb", abb_app)
 
 

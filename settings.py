@@ -1,7 +1,15 @@
 import os
 import sqlite3
 
-LOCAL_DB_PATH = os.environ.get("LOCAL_DB_PATH", "/data/prettylazylibwrapper.db")
+def _default_db_path():
+    """Renamed from PrettyLazyLibWrapper 2026-12-01. Existing installs keep
+    their old db file (data/history lives there), fresh installs get the new
+    name - never two dbs side by side."""
+    new, old = "/data/pretty-book-search.db", "/data/prettylazylibwrapper.db"
+    return old if os.path.exists(old) and not os.path.exists(new) else new
+
+
+LOCAL_DB_PATH = os.environ.get("LOCAL_DB_PATH") or _default_db_path()
 
 # (key, label, is_secret, default) - drives both the live config lookups below
 # and the /config page's rendered form. Env vars of the same name seed a fresh
@@ -21,7 +29,7 @@ SETTING_FIELDS = [
     ("QBIT_PASS", "qBittorrent password", True, ""),
     ("SAB_URL", "SABnzbd URL (optional)", False, ""),
     ("SAB_API_KEY", "SABnzbd API key (optional)", True, ""),
-    ("ABB_BASE", "AudioBookBay base URL, used by the built-in indexer bridge", False, "https://audiobookbay.lu"),
+    ("ABB_BASE", "AudioBookBay URL(s), comma-separated mirrors in order of preference - the bridge fails over to the next one automatically when a domain dies", False, "http://audiobookbay.is,http://audiobookbay.fi,http://audiobookbay.se"),
     ("BRIDGE_API_KEY", "AudioBookBay bridge API key (also set this in Prowlarr's indexer)", True, ""),
     ("ABB_PROXY_URL", "HTTP proxy for reaching AudioBookBay (e.g. http://host:port) - some ISPs block it directly, leave blank to connect direct", False, ""),
     ("NYT_API_KEY", "NYT Books API key, used for the ebook New Releases browse (developer.nytimes.com)", True, ""),

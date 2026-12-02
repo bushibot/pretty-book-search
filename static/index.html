@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PrettyLazyLibWrapper</title>
+<title>Pretty Book Search</title>
 <style>
   :root {
     --bg: #131720;
@@ -197,7 +197,7 @@
 <body>
 
 <header>
-  <div class="logo">Pretty<span>LazyLib</span>Wrapper</div>
+  <div class="logo">Pretty<span>Book</span>Search</div>
   <nav>
     <button id="nav-search" class="active">Search</button>
     <button id="nav-mine">Requests</button>
@@ -436,7 +436,7 @@ async function runSearch() {
     items = await fetch(`${API}/api/search?q=${encodeURIComponent(q)}&book_type=${currentType}&language=${encodeURIComponent(lang)}`).then(r => r.json());
     if (!Array.isArray(items)) throw new Error("bad response");
   } catch (e) {
-    const source = currentType === "audiobook" ? "Audible" : "LazyLibrarian";
+    const source = currentType === "audiobook" ? "Audible" : "the ebook catalog";
     resultsEl.innerHTML = `<div class="empty">Search failed - couldn't reach ${source}. Try again in a moment.</div>`;
     return;
   }

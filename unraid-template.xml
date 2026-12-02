@@ -1,24 +1,24 @@
 <?xml version="1.0"?>
 <Container version="2">
-  <Name>prettylazylibwrapper</Name>
-  <Repository>ghcr.io/bushibot/prettylazylibwrapper:latest</Repository>
-  <Registry>https://github.com/bushibot/prettylazylibwrapper</Registry>
+  <Name>pretty-book-search</Name>
+  <Repository>ghcr.io/bushibot/pretty-book-search:latest</Repository>
+  <Registry>https://github.com/bushibot/pretty-book-search</Registry>
   <Network>bridge</Network>
   <Shell>sh</Shell>
   <Privileged>false</Privileged>
-  <Support>https://github.com/bushibot/prettylazylibwrapper/issues</Support>
-  <Project>https://github.com/bushibot/prettylazylibwrapper</Project>
-  <Overview>Family-friendly frontend for LazyLibrarian - search Audible/GoodReads for clean results and covers, request with one click, tracks status (Wanted/Snatched/Downloaded) per requester. Includes a built-in AudioBookBay Torznab indexer bridge. Requires LazyLibrarian; recommended alongside Audiobookshelf. LAN/Tailscale use only - no authentication.</Overview>
+  <Support>https://github.com/bushibot/pretty-book-search/issues</Support>
+  <Project>https://github.com/bushibot/pretty-book-search</Project>
+  <Overview>Pretty Book Search: a family-friendly book/audiobook request page - search Audible/GoodReads for clean results and covers, request with one click, tracks status (Wanted/Snatched/Downloaded) per requester. Includes a built-in AudioBookBay Torznab indexer bridge. Works with Shelfarr or LazyLibrarian as the download backend; recommended alongside Audiobookshelf. LAN/Tailscale use only - no authentication.</Overview>
   <Category>MediaApp:Other</Category>
   <WebUI>http://[IP]:[PORT:80]/</WebUI>
-  <Icon>https://raw.githubusercontent.com/bushibot/prettylazylibwrapper/main/assets/icon.png</Icon>
+  <Icon>https://raw.githubusercontent.com/bushibot/pretty-book-search/main/assets/icon.png</Icon>
   <ExtraParams/>
   <PostArgs/>
   <CPUset/>
   <DateInstalled/>
   <Requires>LazyLibrarian must already be running and reachable, with an API key generated.</Requires>
   <Config Name="WebUI Port" Target="80" Default="80" Mode="tcp" Description="" Type="Port" Display="always" Required="true" Mask="false">80</Config>
-  <Config Name="Data Path" Target="/data" Default="" Mode="rw" Description="Local request-tracking + settings database" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/prettylazylibwrapper</Config>
+  <Config Name="Data Path" Target="/data" Default="" Mode="rw" Description="Local request-tracking + settings database" Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/pretty-book-search</Config>
   <Config Name="LazyLibrarian appdata dir" Target="/ll-db" Default="" Mode="ro" Description="Read-only access to LazyLibrarian's whole appdata dir (not just the .db file) - the -wal/-shm sibling files next to lazylibrarian.db have to be visible too, or WAL-mode reads see a stale/inconsistent view. All actual status changes go through LL's own API (queueBook/unqueueBook/setBookLock), this app no longer writes to the db file directly - a direct write once collided with LL's own concurrent writes and corrupted it." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/lazylibrarian</Config>
   <Config Name="LL_URL" Target="LL_URL" Default="" Mode="" Description="LazyLibrarian's base URL, e.g. http://192.168.1.x:5299" Type="Variable" Display="always" Required="true" Mask="false"></Config>
   <Config Name="LL_API_KEY" Target="LL_API_KEY" Default="" Mode="" Description="From LazyLibrarian's Settings -> Web Interface" Type="Variable" Display="always" Required="true" Mask="true"></Config>
