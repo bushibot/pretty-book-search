@@ -187,35 +187,139 @@ def get_backend_for_row(row_backend_name):
 # acquired itself, not a household's pre-existing library - see
 # scalable-greeting-pike.md).
 
-def abs_already_have(title, author, book_type):
+# ---------- library ownership (ABS) ----------
+# One cached snapshot of what's actually in the ABS libraries, used both for the
+# "already have it" badge on search results and to reconcile requests against
+# the library. Before 2026-12-01 nothing ever did the latter: a request only
+# became 'downloaded' if ITS OWN download completed, so a book that arrived any
+# other way (older LazyLibrarian grab, manual add, another edition) stayed
+# wanted/dormant forever - 311 of them, 41 still being actively searched.
+
+LIBRARY_INDEX_TTL = 1800
+_library_index = {"at": 0.0, "audiobook": None, "ebook": None}
+_library_lock = threading.Lock()
+_EDITION_RE = re.compile(r"dramati[sz]ed|graphic ?audio|full[- ]cast", re.I)
+
+
+def _surname(name):
+    n = normalize(re.split(r"\s+-\s+", name or "")[0])  # "Ellen Datlow - Editor" -> datlow
+    return n.split()[-1] if n else ""
+
+
+def _title_keys(title):
+    """Comparable forms of a title: with and without the subtitle part, with
+    bracketed noise and leading articles removed. Keys must contain real
+    letters - non-Latin titles normalize to nothing and must never match."""
+    t = re.sub(r"\[.*?\]|\{.*?\}|\((?![^)]*(?:dramati|graphic))[^)]*\)", " ", title or "")
+    keys = set()
+    for part in (t, re.split(r"[:\u2013\u2014]", t)[0]):
+        k = re.sub(r"^(the|a|an) ", "", normalize(part))
+        if len(re.sub(r"[^a-z]", "", k)) >= 3:
+            keys.add(k)
+    return keys
+
+
+def _build_library_index(lib_id):
+    r = requests.get(f"{cfg.ABS_URL.rstrip('/')}/api/libraries/{lib_id}/items",
+                     headers={"Authorization": f"Bearer {cfg.ABS_API_KEY}"},
+                     params={"limit": 0, "minified": 1}, timeout=60)
+    r.raise_for_status()
+    asins, titles = set(), set()
+    for it in r.json().get("results", []):
+        m = (it.get("media") or {}).get("metadata") or {}
+        if m.get("asin"):
+            asins.add(m["asin"].strip().upper())
+        edition = bool(_EDITION_RE.search(" ".join([m.get("title") or "", m.get("subtitle") or "", it.get("relPath") or ""])))
+        surnames = {_surname(a) for a in (m.get("authorName") or "").split(",") if _surname(a)}
+        for key in _title_keys(m.get("title")):
+            for sn in surnames:
+                titles.add((key, sn, edition))
+    return {"asins": asins, "titles": titles}
+
+
+def library_index(book_type):
+    """Cached; returns None if ABS isn't configured or reachable (callers then
+    assume 'not owned' - never block a request on ABS being down)."""
     lib_id = cfg.ABS_AUDIOBOOK_LIBRARY_ID if book_type == "audiobook" else cfg.ABS_EBOOK_LIBRARY_ID
     if not (cfg.ABS_URL and cfg.ABS_API_KEY and lib_id):
-        return False
-    try:
-        r = requests.get(
-            f"{cfg.ABS_URL.rstrip('/')}/api/libraries/{lib_id}/search",
-            headers={"Authorization": f"Bearer {cfg.ABS_API_KEY}"},
-            params={"q": title},
-            timeout=10,
-        )
-        r.raise_for_status()
-        data = r.json()
-    except Exception as e:
-        logger.warning(f"ABS already-have check failed: {e}")
-        return False
+        return None
+    with _library_lock:
+        if _library_index[book_type] is None or time.time() - _library_index["at"] > LIBRARY_INDEX_TTL:
+            try:
+                for bt in ("audiobook", "ebook"):
+                    lid = cfg.ABS_AUDIOBOOK_LIBRARY_ID if bt == "audiobook" else cfg.ABS_EBOOK_LIBRARY_ID
+                    _library_index[bt] = _build_library_index(lid) if lid else {"asins": set(), "titles": set()}
+                _library_index["at"] = time.time()
+            except Exception as e:
+                logger.warning(f"ABS library index refresh failed: {e}")
+                if _library_index[book_type] is None:
+                    return None
+        return _library_index[book_type]
 
-    target_title = normalize(title)
-    target_author_last = normalize(author).split()[-1] if author else ""
-    for entry in data.get("book", []):
-        meta = (entry.get("libraryItem") or {}).get("media", {}).get("metadata", {})
-        if normalize(meta.get("title", "")) != target_title:
-            continue
-        if not target_author_last:
-            return True
-        authors = meta.get("authors") or []
-        if any(target_author_last in normalize(a.get("name", "")) for a in authors):
-            return True
-    return False
+
+def owned_in_library(title, author, book_type, source_id=None):
+    """'asin' / 'title' if the library already has this book, else None.
+    Title matches need the author's surname too, and dramatized/GraphicAudio
+    editions only match each other (owning one isn't owning the other)."""
+    idx = library_index(book_type)
+    if not idx:
+        return None
+    if source_id and source_id.strip().upper() in idx["asins"]:
+        return "asin"
+    sn = _surname(author)
+    if not sn:
+        return None
+    edition = bool(_EDITION_RE.search(title or ""))
+    if any((k, sn, edition) in idx["titles"] for k in _title_keys(title)):
+        return "title"
+    return None
+
+
+def abs_already_have(title, author, book_type, source_id=None):
+    return owned_in_library(title, author, book_type, source_id) is not None
+
+
+LIBRARY_RECONCILE_EVERY = 3600
+_last_reconcile = [0.0]
+
+
+def library_reconcile():
+    """Hourly: any open or dormant request whose book is already in the library
+    is closed as 'downloaded' (download_health='in_library', no email - nothing
+    new arrived) and its Shelfarr request cancelled so it stops searching."""
+    if time.time() - _last_reconcile[0] < LIBRARY_RECONCILE_EVERY:
+        return
+    _last_reconcile[0] = time.time()
+    conn = get_local_db()
+    try:
+        rows = conn.execute("SELECT * FROM requests WHERE status IN ('wanted', 'dormant', 'submitted', 'unresolved')").fetchall()
+    finally:
+        conn.close()
+    if library_index("audiobook") is None:
+        return
+    closed = []
+    for r in rows:
+        how = owned_in_library(r["title"], r["author"], r["book_type"], r["source_id"])
+        if how:
+            closed.append((r, how))
+    if not closed:
+        return
+    now = datetime.utcnow().isoformat()
+    conn = get_local_db()
+    try:
+        for r, how in closed:
+            conn.execute("UPDATE requests SET status='downloaded', download_health='in_library', progress_pct='100', "
+                         "updated_at=? WHERE id=?", (now, r["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+    for r, how in closed:
+        logger.info(f"library reconcile: '{r['title']}' (id {r['id']}, was {r['status']}) already in library by {how} -> downloaded")
+        if r["ll_bookid"] and (r["backend"] or "") == "shelfarr":
+            try:
+                get_backend_for_row("shelfarr").cancel(r["ll_bookid"])
+            except Exception as e:
+                logger.warning(f"library reconcile: Shelfarr cancel failed for {r['ll_bookid']}: {e}")
 
 
 # ---------- live download health (qBittorrent / SABnzbd) ----------
@@ -410,7 +514,7 @@ def audible_to_result(p, existing_requests):
     release_date = pub.split("T")[0] if pub else "0000"
     asin = p.get("asin")
 
-    already_have = abs_already_have(p.get("title", ""), author_name, "audiobook")
+    already_have = abs_already_have(p.get("title", ""), author_name, "audiobook", asin)
     req_status = existing_requests.get(asin)
     is_preorder = release_date != "0000" and release_date > datetime.utcnow().strftime("%Y-%m-%d")
 
@@ -1064,7 +1168,7 @@ def _watchlist_process_products(products, match_author, requester, existing_sour
             # follow only ever pulls in that author's own actual books.
             continue
         title = p.get("title", "")
-        if not title or abs_already_have(title, author_name, "audiobook"):
+        if not title or abs_already_have(title, author_name, "audiobook", asin):
             continue
         images = p.get("product_images", {})
         cover = images.get("500") or images.get("1000") or images.get("300")
@@ -1347,7 +1451,7 @@ def status_poll_loop():
     while True:
         try:
             poll_once()
-            for fn in (revive_trickle, dormant_trickle):
+            for fn in (library_reconcile, revive_trickle, dormant_trickle):
                 try:
                     fn()
                 except Exception as e:

@@ -10,8 +10,9 @@ from datetime import datetime, timezone
 
 import requests
 from bs4 import BeautifulSoup
-from fastapi import FastAPI, Query
-from fastapi.responses import Response
+from fastapi import FastAPI, Query, Request
+from fastapi.responses import Response, RedirectResponse
+from requests.adapters import HTTPAdapter
 
 from settings import cfg
 
@@ -75,8 +76,70 @@ ABB_HOST_RE = re.compile(r"^https?://(?:www\.)?(?:the)?audiobookbay\.[a-z]{2,}",
 _active = {"base": None}
 
 
+# A mirror may be pinned to an IP as "https://audiobookbay.lu|176.97.124.219":
+# the domain's DNS is gone (NXDOMAIN since 2026-12-01) but the server still
+# serves it with a valid certificate (Sectigo, to 2027-01-13), so connecting to
+# the IP with the real hostname for SNI + cert check gives proper HTTPS.
+def _parse_mirrors() -> list[tuple[str, str | None]]:
+    out = []
+    for m in (cfg.ABB_BASE or "").split(","):
+        m = m.strip()
+        if not m:
+            continue
+        base, _, ip = m.partition("|")
+        out.append((base.strip().rstrip("/"), ip.strip() or None))
+    return out
+
+
 def abb_mirrors() -> list[str]:
-    return [m.strip().rstrip("/") for m in (cfg.ABB_BASE or "").split(",") if m.strip()]
+    return [b for b, _ in _parse_mirrors()]
+
+
+def _pin_for(base: str) -> str | None:
+    return dict(_parse_mirrors()).get(base)
+
+
+class _PinnedSNIAdapter(HTTPAdapter):
+    """Connects to an IP but does TLS (SNI + certificate verification) for the
+    real hostname - works through the HTTP CONNECT proxy too, since the proxy
+    is only ever asked for the IP."""
+
+    def __init__(self, hostname, **kw):
+        self._hostname = hostname
+        super().__init__(**kw)
+
+    def build_connection_pool_key_attributes(self, request, verify, cert=None):
+        host_params, pool_kwargs = super().build_connection_pool_key_attributes(request, verify, cert)
+        pool_kwargs["server_hostname"] = self._hostname
+        pool_kwargs["assert_hostname"] = self._hostname
+        return host_params, pool_kwargs
+
+
+_sessions: dict = {}
+
+
+def _get(url: str, timeout: int):
+    """requests.get, except URLs on a pinned mirror go to its IP with correct TLS."""
+    for base, ip in _parse_mirrors():
+        if ip and url.startswith(base):
+            parsed = urllib.parse.urlsplit(base)
+            key = (parsed.hostname, ip)
+            if key not in _sessions:
+                sess = requests.Session()
+                sess.mount(f"https://{ip}", _PinnedSNIAdapter(parsed.hostname))
+                _sessions[key] = sess
+            ip_url = f"{parsed.scheme}://{ip}" + url[len(base):]
+            r = _sessions[key].get(ip_url, headers={**HEADERS, "Host": parsed.hostname},
+                                   timeout=timeout, proxies=_proxies(), allow_redirects=False)
+            if r.is_redirect and r.headers.get("location", "").startswith("/"):
+                r = _sessions[key].get(f"{parsed.scheme}://{ip}" + r.headers["location"],
+                                       headers={**HEADERS, "Host": parsed.hostname},
+                                       timeout=timeout, proxies=_proxies(), allow_redirects=False)
+            r.url_display = url
+            return r
+    r = requests.get(url, headers=HEADERS, timeout=timeout, proxies=_proxies())
+    r.url_display = r.url
+    return r
 
 
 def abb_base() -> str:
@@ -129,7 +192,11 @@ _rate_lock = threading.Lock()
 _last_request_at = 0.0
 
 
-def _throttle():
+class BudgetExceeded(Exception):
+    """This request's time budget would run out waiting in the ABB queue."""
+
+
+def _throttle(deadline: float | None = None):
     """Every outbound request to ABB funnels through fetch() (search pages
     and detail pages alike), so this is the one place that needs to enforce
     spacing. A single LL search can fan out into several detail-page fetches,
@@ -145,12 +212,14 @@ def _throttle():
         min_interval = float(cfg.ABB_MIN_REQUEST_INTERVAL or 3)
         jitter = random.uniform(0, min_interval * 0.5)
         wait = _last_request_at + min_interval + jitter - time.time()
+        if deadline and time.time() + max(wait, 0) > deadline:
+            raise BudgetExceeded()
         if wait > 0:
             time.sleep(wait)
         _last_request_at = time.time()
 
 
-def fetch(url: str, timeout: int = 20) -> tuple[str, str]:
+def fetch(url: str, timeout: int = 20, deadline: float | None = None) -> tuple[str, str]:
     """Returns (html, final_url) - final_url lets callers detect when ABB
     silently redirected a search away from the results page.
 
@@ -158,17 +227,17 @@ def fetch(url: str, timeout: int = 20) -> tuple[str, str]:
     mirror in turn if the domain itself is unusable (see _mirror_failure)."""
     path = ABB_HOST_RE.sub("", url, count=1)
     if path == url:  # not an ABB URL - no failover
-        _throttle()
-        r = requests.get(url, headers=HEADERS, timeout=timeout, proxies=_proxies())
+        _throttle(deadline)
+        r = _get(url, timeout)
         r.raise_for_status()
-        return r.text, r.url
+        return r.text, r.url_display
     current = abb_base()
     order = [current] + [m for m in abb_mirrors() if m != current]
     last_err = None
     for base in order:
-        _throttle()
+        _throttle(deadline)
         try:
-            r = requests.get(base + path, headers=HEADERS, timeout=timeout, proxies=_proxies())
+            r = _get(base + path, timeout)
             r.raise_for_status()
         except Exception as e:
             if not _mirror_failure(e):
@@ -180,11 +249,31 @@ def fetch(url: str, timeout: int = 20) -> tuple[str, str]:
             if _active["base"]:
                 log.warning("ABB failed over %s -> %s", _active["base"], base)
             _active["base"] = base
-        return r.text, r.url
+        return r.text, r.url_display
     raise last_err
 
 
-def search_abb(query: str, limit: int = 25) -> list[dict]:
+_SIZE_RE = re.compile(r"File Size:\s*(?:<[^>]+>)?\s*([\d.]+)\s*(?:<[^>]+>)?\s*([KMGT])B", re.I)
+
+
+def _listing_info(post) -> dict:
+    """Size / language / posted date straight from a search-results entry, so a
+    search never needs a detail-page fetch."""
+    html = str(post)
+    info = {"size_bytes": 0, "language": "", "posted": ""}
+    m = _SIZE_RE.search(html)
+    if m:
+        info["size_bytes"] = int(float(m.group(1)) * {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}[m.group(2).upper()])
+    m = re.search(r"Language:\s*([A-Za-z]+)", post.get_text(" "))
+    if m:
+        info["language"] = m.group(1)
+    m = re.search(r"Posted:\s*([0-9]{1,2} [A-Za-z]{3} [0-9]{4})", post.get_text(" "))
+    if m:
+        info["posted"] = m.group(1)
+    return info
+
+
+def search_abb(query: str, limit: int = 25, deadline: float | None = None) -> list[dict]:
     """Search ABB and return a list of {title, url} for candidate books.
     Empty query falls back to the homepage's recent-releases listing, so
     indexer connection tests (which probe with no query) get real results."""
@@ -195,7 +284,7 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
         url = f"{abb_base()}/?s={urllib.parse.quote_plus(query.lower())}"
     else:
         url = abb_base() + "/"
-    html, final_url = fetch(url)
+    html, final_url = fetch(url, deadline=deadline)
     if is_search and "?s=" not in final_url:
         # ABB silently bounced the search back to the homepage instead of
         # showing (possibly empty) results - treat as zero matches rather
@@ -205,6 +294,21 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
     soup = BeautifulSoup(html, "lxml")
     results = []
     seen = set()
+    posts = soup.select("div.post")
+    if posts:
+        for post in posts:
+            a = post.select_one("div.postTitle a[href*='/abss/']")
+            if not a:
+                continue
+            href = rebase(a.get("href", ""))
+            title = a.get_text(strip=True)
+            if not title or href in seen:
+                continue
+            seen.add(href)
+            results.append({"title": title, "url": href, **_listing_info(post)})
+            if len(results) >= limit:
+                break
+        return results
     for a in soup.select('a[href*="/abss/"]'):
         # ABB's pages mix the live mirror with dead hardcoded domains, so the
         # same book appears under several hosts - dedupe after re-pointing.
@@ -224,13 +328,42 @@ def search_abb(query: str, limit: int = 25) -> list[dict]:
     return results
 
 
+DETAIL_CACHE_PATH = os.path.join(DATA_DIR, "abb_detail_cache.json")
+_detail_lock = threading.Lock()
+
+
+def _detail_key(url: str) -> str:
+    return ABB_HOST_RE.sub("", url, count=1)  # mirror-independent
+
+
+def cached_detail(url: str) -> dict | None:
+    """A torrent's hash/trackers never change, so detail pages are fetched at
+    most once ever and kept on disk."""
+    with _detail_lock:
+        try:
+            return json.load(open(DETAIL_CACHE_PATH)).get(_detail_key(url))
+        except Exception:
+            return None
+
+
+def _store_detail(url: str, result: dict):
+    with _detail_lock:
+        try:
+            cache = json.load(open(DETAIL_CACHE_PATH))
+        except Exception:
+            cache = {}
+        cache[_detail_key(url)] = result
+        tmp = DETAIL_CACHE_PATH + ".tmp"
+        json.dump(cache, open(tmp, "w"))
+        os.replace(tmp, DETAIL_CACHE_PATH)
+
+
 def parse_detail(url: str) -> dict | None:
-    """Fetch a book detail page and extract hash/trackers/size. Cached briefly."""
-    now = time.time()
+    """Fetch a book detail page and extract hash/trackers/size (cached forever)."""
     url = rebase(url)
-    cached = _detail_cache.get(url)
-    if cached and now - cached[0] < CACHE_TTL:
-        return cached[1]
+    hit = cached_detail(url)
+    if hit:
+        return hit
 
     try:
         html, _ = fetch(url)
@@ -279,7 +412,7 @@ def parse_detail(url: str) -> dict | None:
         "size_bytes": size_bytes or 0,
         "url": url,
     }
-    _detail_cache[url] = (now, result)
+    _store_detail(url, result)
     return result
 
 
@@ -332,6 +465,11 @@ CAPS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 def rss_item(item: dict) -> str:
+    """Items with a known hash carry the magnet directly; the rest carry a
+    /grab link that resolves the detail page only if this release is chosen
+    (Shelfarr follows a redirect to magnet: - qbittorrent.rb resolve logic)."""
+    if not item.get("info_hash"):
+        return rss_item_lazy(item)
     magnet = build_magnet(item)
     title = (
         item["title"]
@@ -361,6 +499,32 @@ def rss_item(item: dict) -> str:
     </item>"""
 
 
+def _xml(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def rss_item_lazy(item: dict) -> str:
+    pub_date = datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S +0000")
+    link = _xml(item["grab_link"])
+    guid = _xml("abb-" + _detail_key(item["url"]).strip("/").split("/")[-1])
+    return f"""    <item>
+      <title>{_xml(item["title"])}</title>
+      <guid isPermaLink="false">{guid}</guid>
+      <link>{link}</link>
+      <comments>{_xml(item['url'])}</comments>
+      <pubDate>{pub_date}</pubDate>
+      <size>{item.get('size_bytes') or 0}</size>
+      <category>3030</category>
+      <enclosure url="{link}" length="{item.get('size_bytes') or 0}" type="application/x-bittorrent"/>
+      <torznab:attr name="category" value="3030"/>
+      <torznab:attr name="size" value="{item.get('size_bytes') or 0}"/>
+      <torznab:attr name="seeders" value="1"/>
+      <torznab:attr name="peers" value="1"/>
+      <torznab:attr name="downloadvolumefactor" value="0"/>
+      <torznab:attr name="uploadvolumefactor" value="1"/>
+    </item>"""
+
+
 def rss_wrapper(items: list[dict]) -> str:
     body = "\n".join(rss_item(i) for i in items)
     return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -373,8 +537,19 @@ def rss_wrapper(items: list[dict]) -> str:
 </rss>"""
 
 
+# Prowlarr marks an indexer failed (and backs it off for up to a day) when it
+# doesn't answer in time. Before 2026-12-01 every search also fetched a detail
+# page per result through the shared 3s+jitter ABB queue, so a burst of
+# Shelfarr searches timed out and the bridge sat in Prowlarr backoff from
+# 2026-11-06 on - ABB effectively unused for a month. Now: one ABB request per
+# search, a hard time budget, and detail pages only on grab.
+SEARCH_BUDGET_SEC = 45
+EMPTY_CACHE_TTL = 6 * 60 * 60
+
+
 @app.get("/api")
 def api(
+    request: Request,
     apikey: str = Query(default=""),
     t: str = Query(default="search"),
     q: str = Query(default=""),
@@ -395,59 +570,70 @@ def api(
     book_key = _book_key(q, author, title)
     with _search_cache_lock:
         cached = _load_search_cache().get(book_key)
-    if cached and time.time() - cached["checked_at"] < SEARCH_CACHE_TTL:
-        age_hrs = (time.time() - cached["checked_at"]) / 3600
-        log.info("book_key=%r served from cache (checked %.1fh ago), skipping ABB", book_key, age_hrs)
-        return Response(content=rss_wrapper(cached["items"]), media_type="application/xml")
+    if cached:
+        ttl = SEARCH_CACHE_TTL if cached.get("items") else EMPTY_CACHE_TTL
+        if time.time() - cached["checked_at"] < ttl:
+            log.info("book_key=%r served from cache", book_key)
+            return Response(content=rss_wrapper(cached["items"]), media_type="application/xml")
 
-    # Build query attempts in priority order. ABB's own search is a fussy
-    # WordPress fuzzy search - "title only" often finds nothing while
-    # "author + title" or "author only" succeeds, so try progressively
-    # narrower fallbacks rather than a single fixed query.
+    # ABB's own search is a fussy WordPress fuzzy search - try progressively
+    # narrower queries, but within the time budget.
     attempts = []
-    if q:
-        attempts.append(q)
-    if author and title:
-        attempts.append(f"{author} {title}")
-    if title:
-        attempts.append(title)
-    if author:
-        attempts.append(author)
-    if not attempts:
-        attempts.append("")  # recent-releases fallback
-
+    for a in ([q] if q else []) + ([f"{author} {title}"] if author and title else []) + \
+             ([title] if title else []) + ([author] if author else []):
+        if a not in attempts:
+            attempts.append(a)
+    attempts = attempts[:3] or [""]
     search_terms = q or f"{author} {title}".strip()
-    log.info("search attempts=%r", attempts)
+    deadline = time.time() + SEARCH_BUDGET_SEC
 
-    candidates = []
-    used_query = None
+    candidates, errored = [], False
     for attempt in attempts:
         try:
-            found = search_abb(attempt, limit=min(limit, 50))
+            found = search_abb(attempt, limit=min(limit, 50), deadline=deadline)
+        except BudgetExceeded:
+            log.warning("search budget used up before %r - returning what we have, not caching", attempt)
+            errored = True
+            break
         except Exception as e:
             log.error("search failed for %r: %s", attempt, e)
+            errored = True
             continue
         relevant = filter_relevant(found, search_terms) if attempt else found
         if relevant:
             candidates = relevant
-            used_query = attempt
             break
-    log.info("used_query=%r -> %d relevant candidates", used_query, len(candidates))
 
+    # this endpoint's own URL minus "/api" - right whether mounted at /abb or run standalone
+    base = str(request.url).split("?")[0].rsplit("/", 1)[0]
     items = []
     for c in candidates:
-        detail = parse_detail(c["url"])
-        if detail:
-            items.append(detail)
+        d = cached_detail(c["url"])
+        if d:
+            items.append({**d, "size_bytes": d.get("size_bytes") or c.get("size_bytes") or 0})
+        else:
+            items.append({**c, "grab_link": f"{base}/grab?" + urllib.parse.urlencode({"u": c["url"], "apikey": apikey})})
+    log.info("q=%r -> %d results (%d with cached magnet)", search_terms, len(items), sum(1 for i in items if i.get("info_hash")))
 
-    log.info("used_query=%r -> %d candidates, %d with usable magnet data", used_query, len(candidates), len(items))
-
-    with _search_cache_lock:
-        cache = _load_search_cache()
-        cache[book_key] = {"checked_at": time.time(), "items": items}
-        _save_search_cache(cache)
-
+    if items or not errored:
+        with _search_cache_lock:
+            cache = _load_search_cache()
+            cache[book_key] = {"checked_at": time.time(), "items": items}
+            _save_search_cache(cache)
     return Response(content=rss_wrapper(items), media_type="application/xml")
+
+
+@app.get("/grab")
+def grab(u: str = Query(...), apikey: str = Query(default="")):
+    """Resolve one ABB release to its magnet, only when it's actually chosen."""
+    if apikey != cfg.BRIDGE_API_KEY:
+        return Response(status_code=401)
+    if not (ABB_HOST_RE.match(u) or u.startswith("/abss/")) or "/abss/" not in u:
+        return Response(status_code=400)  # only ever fetch ABB book pages
+    d = parse_detail(u)
+    if not d:
+        return Response(status_code=404)
+    return RedirectResponse(build_magnet(d), status_code=302)
 
 
 @app.get("/health")

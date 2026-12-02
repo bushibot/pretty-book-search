@@ -115,6 +115,9 @@ class Backend:
     def retry_search(self, backend_ref, book_type) -> None:
         raise NotImplementedError
 
+    def cancel(self, backend_ref) -> None:
+        """Stop the backend looking for a request (we already own the book). Optional."""
+
     def reset_wanted(self, backend_ref, book_type) -> None:
         """Used by cleanup_stale_torrents() after removing a dead torrent -
         put the request back in a state that'll be retried."""
@@ -543,6 +546,16 @@ class ShelfarrBackend(Backend):
                 self._api("POST", f"requests/{backend_ref}/retry")
             except Exception as e:
                 logger.warning(f"Shelfarr retry failed for {backend_ref}: {e}")
+
+    def cancel(self, backend_ref):
+        """Stop Shelfarr searching for something we turned out to already own.
+        Shelfarr refuses for requests past the point of cancelling (e.g.
+        mid-download) - that's fine, those finish on their own."""
+        if backend_ref:
+            url = f"{self.cfg.SHELFARR_URL.rstrip('/')}/api/v1/requests/{backend_ref}"
+            r = requests.delete(url, headers=self._headers(), timeout=30)
+            if r.status_code not in (200, 404, 422):
+                r.raise_for_status()
 
     def reset_wanted(self, backend_ref, book_type):
         # Shelfarr has no separate "reset to wanted" concept - retry is the
