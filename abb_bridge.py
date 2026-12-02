@@ -270,7 +270,93 @@ def _listing_info(post) -> dict:
     m = re.search(r"Posted:\s*([0-9]{1,2} [A-Za-z]{3} [0-9]{4})", post.get_text(" "))
     if m:
         info["posted"] = m.group(1)
+    m = re.search(r"Format:\s*([A-Za-z0-9]+)", post.get_text(" "))
+    info["format"] = m.group(1).upper() if m else ""
     return info
+
+
+# ---------- seeders: real counts from the release's HTTP trackers ----------
+# ABB pages don't show seeders, and Shelfarr won't auto-grab under its
+# min-seeders bar (3). Reporting a made-up number would bring back the
+# zero-seed stalled downloads of 2026-08 (lazylibrarian-seeder-triage), so ask
+# the trackers - HTTP(S) ones only, through the same VPN proxy (UDP can't go
+# through an HTTP proxy and would expose the home IP).
+SCRAPE_TTL = 6 * 60 * 60
+_scrape_cache: dict = {}
+
+
+def _scrape_one(announce: str, info_hash: str):
+    if "/announce" not in announce:
+        return None
+    url = announce.replace("/announce", "/scrape") + "?info_hash=" + urllib.parse.quote(bytes.fromhex(info_hash))
+    try:
+        r = requests.get(url, timeout=4, proxies=_proxies(), headers=HEADERS)
+        m = re.search(rb"8:completei(\d+)e", r.content)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def seeders_for(detail: dict) -> int | None:
+    h = detail.get("info_hash")
+    if not h:
+        return None
+    hit = _scrape_cache.get(h)
+    if hit and time.time() - hit[0] < SCRAPE_TTL:
+        return hit[1]
+    from concurrent.futures import ThreadPoolExecutor
+    http = [t for t in detail.get("trackers") or [] if t.startswith("http")][:6]
+    if not http:
+        return None
+    with ThreadPoolExecutor(len(http)) as ex:
+        counts = [c for c in ex.map(lambda t: _scrape_one(t, h), http) if c is not None]
+    best = max(counts) if counts else None
+    _scrape_cache[h] = (time.time(), best)
+    return best
+
+
+# ---------- background detail prefetch ----------
+# Searches return immediately with what's cached; uncached detail pages are
+# fetched afterwards (through the normal throttle) so the NEXT search for the
+# same book has a hash, real seeders and a direct magnet.
+_prefetch_q: list = []
+_prefetch_lock = threading.Lock()
+_prefetch_started = [False]
+
+
+def _prefetch_worker():
+    while True:
+        with _prefetch_lock:
+            url = _prefetch_q.pop(0) if _prefetch_q else None
+        if not url:
+            time.sleep(2)
+            continue
+        try:
+            if not cached_detail(url):
+                parse_detail(url)
+        except Exception as e:
+            log.warning("prefetch failed for %s: %s", url, e)
+
+
+def prefetch(urls):
+    with _prefetch_lock:
+        for u in urls:
+            if u not in _prefetch_q and len(_prefetch_q) < 200:
+                _prefetch_q.append(u)
+        if not _prefetch_started[0]:
+            threading.Thread(target=_prefetch_worker, daemon=True).start()
+            _prefetch_started[0] = True
+
+
+def decorate_title(title: str, info: dict) -> str:
+    """Shelfarr's release_scorer awards language (25) and format (10) points
+    from words in the release title; ABB titles carry neither, so a correct
+    ABB hit lost to wrong NZBs that say 'English'. Add them from the listing."""
+    tags = []
+    if info.get("language"):
+        tags.append(info["language"])
+    tags.append(("Audiobook " + info.get("format", "")).strip())
+    return f"{title} [{'] ['.join(tags)}]"
 
 
 def search_abb(query: str, limit: int = 25, deadline: float | None = None) -> list[dict]:
@@ -358,7 +444,7 @@ def _store_detail(url: str, result: dict):
         os.replace(tmp, DETAIL_CACHE_PATH)
 
 
-def parse_detail(url: str) -> dict | None:
+def parse_detail(url: str, deadline: float | None = None) -> dict | None:
     """Fetch a book detail page and extract hash/trackers/size (cached forever)."""
     url = rebase(url)
     hit = cached_detail(url)
@@ -366,7 +452,9 @@ def parse_detail(url: str) -> dict | None:
         return hit
 
     try:
-        html, _ = fetch(url)
+        html, _ = fetch(url, deadline=deadline)
+    except BudgetExceeded:
+        raise
     except Exception as e:
         log.warning("failed to fetch detail page %s: %s", url, e)
         return None
@@ -492,8 +580,8 @@ def rss_item(item: dict) -> str:
       <torznab:attr name="size" value="{item['size_bytes']}"/>
       <torznab:attr name="infohash" value="{item['info_hash']}"/>
       <torznab:attr name="magneturl" value="{magnet_xml}"/>
-      <torznab:attr name="seeders" value="1"/>
-      <torznab:attr name="peers" value="1"/>
+      <torznab:attr name="seeders" value="{item.get('seeders') or 0}"/>
+      <torznab:attr name="peers" value="{item.get('seeders') or 0}"/>
       <torznab:attr name="downloadvolumefactor" value="0"/>
       <torznab:attr name="uploadvolumefactor" value="1"/>
     </item>"""
@@ -518,8 +606,8 @@ def rss_item_lazy(item: dict) -> str:
       <enclosure url="{link}" length="{item.get('size_bytes') or 0}" type="application/x-bittorrent"/>
       <torznab:attr name="category" value="3030"/>
       <torznab:attr name="size" value="{item.get('size_bytes') or 0}"/>
-      <torznab:attr name="seeders" value="1"/>
-      <torznab:attr name="peers" value="1"/>
+      <torznab:attr name="seeders" value="0"/>
+      <torznab:attr name="peers" value="0"/>
       <torznab:attr name="downloadvolumefactor" value="0"/>
       <torznab:attr name="uploadvolumefactor" value="1"/>
     </item>"""
@@ -567,14 +655,32 @@ def api(
             status_code=401,
         )
 
+    base = str(request.url).split("?")[0].rsplit("/", 1)[0]
+
+    def respond(cands):
+        items = []
+        for c in cands:
+            d = cached_detail(c["url"]) if c.get("url") else None
+            if not d and c.get("info_hash"):  # pre-2026-12-01 cache entries held full details
+                d = c
+            info = {"language": c.get("language", ""), "format": c.get("format", "")}
+            name = decorate_title(c.get("title") or (d or {}).get("title", ""), info)
+            if d:
+                items.append({**d, "title": name, "size_bytes": c.get("size_bytes") or d.get("size_bytes") or 0,
+                              "seeders": seeders_for(d)})
+            else:
+                items.append({**c, "title": name, "grab_link": f"{base}/grab?" + urllib.parse.urlencode({"u": c["url"], "apikey": apikey})})
+        prefetch([c["url"] for c in cands if c.get("url") and not cached_detail(c["url"])])
+        log.info("q=%r -> %d results (%d with magnet)", book_key, len(items), sum(1 for i in items if i.get("info_hash")))
+        return Response(content=rss_wrapper(items), media_type="application/xml")
+
     book_key = _book_key(q, author, title)
     with _search_cache_lock:
         cached = _load_search_cache().get(book_key)
     if cached:
         ttl = SEARCH_CACHE_TTL if cached.get("items") else EMPTY_CACHE_TTL
         if time.time() - cached["checked_at"] < ttl:
-            log.info("book_key=%r served from cache", book_key)
-            return Response(content=rss_wrapper(cached["items"]), media_type="application/xml")
+            return respond(cached["items"])
 
     # ABB's own search is a fussy WordPress fuzzy search - try progressively
     # narrower queries, but within the time budget.
@@ -604,23 +710,27 @@ def api(
             candidates = relevant
             break
 
-    # this endpoint's own URL minus "/api" - right whether mounted at /abb or run standalone
-    base = str(request.url).split("?")[0].rsplit("/", 1)[0]
-    items = []
-    for c in candidates:
-        d = cached_detail(c["url"])
-        if d:
-            items.append({**d, "size_bytes": d.get("size_bytes") or c.get("size_bytes") or 0})
-        else:
-            items.append({**c, "grab_link": f"{base}/grab?" + urllib.parse.urlencode({"u": c["url"], "apikey": apikey})})
-    log.info("q=%r -> %d results (%d with cached magnet)", search_terms, len(items), sum(1 for i in items if i.get("info_hash")))
+    # Shelfarr may not search this book again for a long time, so give its first
+    # look real hashes + seeders: fetch the top uncached detail pages now if the
+    # budget allows (the rest are prefetched in the background).
+    for c in candidates[:2]:
+        if cached_detail(c["url"]):
+            continue
+        if deadline - time.time() < 15:
+            break
+        try:
+            parse_detail(c["url"], deadline=deadline - 8)
+        except BudgetExceeded:
+            break
+        except Exception as e:
+            log.warning("inline detail fetch failed for %s: %s", c["url"], e)
 
-    if items or not errored:
+    if candidates or not errored:
         with _search_cache_lock:
             cache = _load_search_cache()
-            cache[book_key] = {"checked_at": time.time(), "items": items}
+            cache[book_key] = {"checked_at": time.time(), "items": candidates}
             _save_search_cache(cache)
-    return Response(content=rss_wrapper(items), media_type="application/xml")
+    return respond(candidates)
 
 
 @app.get("/grab")
