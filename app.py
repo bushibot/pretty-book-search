@@ -1382,7 +1382,15 @@ def archive_old_downloads(torrents):
     leaves the original seeding in qBittorrent forever. Once there are more
     than KEEP_SEEDING_COUNT finished book torrents, remove the oldest ones
     from qBittorrent (their data is already safely duplicated in the
-    library) so the client doesn't accumulate indefinitely."""
+    library) so the client doesn't accumulate indefinitely.
+
+    DISABLED 2026-12-04: this deleted torrents AND their files on the
+    assumption that the library already had a copy, without checking. House
+    policy: never delete a file unless we know what it is and that it is safe.
+    Finished book torrents are now removed by the Unraid user script
+    abs_verified_book_cleanup, which first verifies every book file is present
+    in an Audiobookshelf library item. Re-enable only with an equivalent check."""
+    return
     now = time.time()
     done = [
         (h, t) for h, t in torrents.items()
