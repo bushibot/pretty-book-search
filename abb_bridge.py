@@ -1,4 +1,5 @@
 import os
+import collections
 import re
 import json
 import time
@@ -181,6 +182,9 @@ def check_abb_health() -> dict:
     try:
         fetch(abb_base() + "/", timeout=10)
         _health_cache.update(status="ok", detail="")
+    except ABBPaused as e:
+        # Cap reached is our own limit, not an outage.
+        _health_cache.update(status="down" if _breaker["fails"] else "ok", detail=str(e))
     except Exception as e:
         _health_cache.update(status="down", detail=str(e))
     _health_cache["base"] = abb_base()
@@ -219,6 +223,68 @@ def _throttle(deadline: float | None = None):
         _last_request_at = time.time()
 
 
+class ABBPaused(Exception):
+    """Not sent: every mirror failed recently, or the hourly cap is used up."""
+
+
+# When every mirror fails, stop asking for a while instead of retrying all of
+# them for every queued search. Without this a block fed itself: ~12,000 failed
+# requests/day (Dec 2026) at a server that was only refusing our VPN address.
+PAUSE_FIRST = 60
+PAUSE_MAX = 2 * 60 * 60
+_breaker_lock = threading.Lock()
+_breaker = {"fails": 0, "until": 0.0}
+_sent: collections.deque = collections.deque()
+
+
+def _gate() -> bool:
+    """Raise ABBPaused unless this request may go out. After a pause expires
+    only one caller gets through to probe; returns True for that caller."""
+    now = time.time()
+    with _breaker_lock:
+        if now < _breaker["until"]:
+            raise ABBPaused(f"AudioBookBay not answering - next try in {int(_breaker['until'] - now)}s")
+        if _breaker["fails"]:
+            _breaker["until"] = now + 120  # longer than one pass over the mirrors
+            return True
+    return False
+
+
+def _count_request(probe: bool):
+    cap = int(float(cfg.ABB_MAX_PER_HOUR or 0))
+    now = time.time()
+    with _breaker_lock:
+        if not probe and now < _breaker["until"]:
+            raise ABBPaused("paused while this request was queued")
+        while _sent and now - _sent[0] > 3600:
+            _sent.popleft()
+        if cap and len(_sent) >= cap:
+            raise ABBPaused(f"hourly AudioBookBay cap ({cap}) reached")
+        _sent.append(now)
+
+
+def _all_failed(probe: bool):
+    with _breaker_lock:
+        if not probe and time.time() < _breaker["until"]:
+            return  # another request already started this pause
+        _breaker["fails"] += 1
+        pause = min(PAUSE_FIRST * 2 ** min(_breaker["fails"] - 1, 20), PAUSE_MAX)
+        _breaker["until"] = time.time() + pause
+    log.warning("every ABB mirror failed (%d in a row) - pausing %ds", _breaker["fails"], pause)
+
+
+def _answered():
+    with _breaker_lock:
+        _breaker.update(fails=0, until=0.0)
+
+
+def _probe_cancelled():
+    """The probe never reached ABB, so let the next caller probe instead."""
+    with _breaker_lock:
+        if _breaker["fails"]:
+            _breaker["until"] = 0.0
+
+
 def fetch(url: str, timeout: int = 20, deadline: float | None = None) -> tuple[str, str]:
     """Returns (html, final_url) - final_url lets callers detect when ABB
     silently redirected a search away from the results page.
@@ -231,16 +297,26 @@ def fetch(url: str, timeout: int = 20, deadline: float | None = None) -> tuple[s
         r = _get(url, timeout)
         r.raise_for_status()
         return r.text, r.url_display
+    probe = _gate()
     current = abb_base()
     order = [current] + [m for m in abb_mirrors() if m != current]
     last_err = None
     for base in order:
-        _throttle(deadline)
+        try:
+            _throttle(deadline)
+            _count_request(probe)
+        except (BudgetExceeded, ABBPaused):
+            if probe and last_err is None:
+                _probe_cancelled()
+            elif last_err is not None:
+                _all_failed(probe)  # ran out of time, but nothing answered
+            raise
         try:
             r = _get(base + path, timeout)
             r.raise_for_status()
         except Exception as e:
             if not _mirror_failure(e):
+                _answered()  # the site replied, this page is just bad
                 raise
             log.warning("ABB mirror %s unusable (%s), trying next", base, type(e).__name__)
             last_err = e
@@ -249,7 +325,9 @@ def fetch(url: str, timeout: int = 20, deadline: float | None = None) -> tuple[s
             if _active["base"]:
                 log.warning("ABB failed over %s -> %s", _active["base"], base)
             _active["base"] = base
+        _answered()
         return r.text, r.url_display
+    _all_failed(probe)
     raise last_err
 
 
@@ -699,6 +777,9 @@ def api(
             found = search_abb(attempt, limit=min(limit, 50), deadline=deadline)
         except BudgetExceeded:
             log.warning("search budget used up before %r - returning what we have, not caching", attempt)
+            errored = True
+            break
+        except ABBPaused:
             errored = True
             break
         except Exception as e:
