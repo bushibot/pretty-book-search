@@ -82,7 +82,8 @@ def init_local_db():
         cols.add("requested_for")
     for col, default in [("progress_pct", "0"), ("download_health", "'sending'"), ("health_checked_at", "NULL"), ("backend", "NULL"), ("requested_by", "NULL"),
                          ("wanted_since", "NULL"), ("revive_queued_at", "NULL"), ("revive_priority", "NULL"),
-                         ("dormant_checked_at", "NULL"), ("audible_missing", "0")]:
+                         ("dormant_checked_at", "NULL"), ("audible_missing", "0"),
+                         ("archived_at", "NULL")]:
         if col not in cols:
             conn.execute(f"ALTER TABLE requests ADD COLUMN {col} TEXT DEFAULT {default}")
     # rows created before the backend column existed all came from LL - the
@@ -1010,7 +1011,7 @@ def my_requests(requested_for: str, include_expired: bool = False):
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM requests WHERE requested_for=? AND status NOT IN ('expired', 'dormant', 'cancelled') ORDER BY created_at DESC", (requested_for,)
+                "SELECT * FROM requests WHERE requested_for=? AND status NOT IN ('expired', 'dormant', 'cancelled', 'archived') ORDER BY created_at DESC", (requested_for,)
             ).fetchall()
     finally:
         conn.close()
@@ -1024,7 +1025,7 @@ def all_requests(include_expired: bool = False):
         if include_expired:
             rows = conn.execute("SELECT * FROM requests ORDER BY created_at DESC").fetchall()
         else:
-            rows = conn.execute("SELECT * FROM requests WHERE status NOT IN ('expired', 'dormant', 'cancelled') ORDER BY created_at DESC").fetchall()
+            rows = conn.execute("SELECT * FROM requests WHERE status NOT IN ('expired', 'dormant', 'cancelled', 'archived') ORDER BY created_at DESC").fetchall()
     finally:
         conn.close()
     return [dict(r) for r in rows]
@@ -1698,7 +1699,7 @@ def poll_once():
     try:
         rows = conn_local.execute(
             "SELECT id, ll_bookid, book_type, status, title, author, release_date, backend, requested_for, created_at, wanted_since FROM requests "
-            "WHERE status NOT IN ('downloaded', 'unresolved', 'expired', 'dormant', 'cancelled')"
+            "WHERE status NOT IN ('downloaded', 'unresolved', 'expired', 'dormant', 'cancelled', 'archived')"
         ).fetchall()
     finally:
         conn_local.close()
