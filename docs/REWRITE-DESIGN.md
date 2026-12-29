@@ -172,30 +172,70 @@ drive this. Concretely:
 
 This replaces the current single flat config page.
 
-## 6c. Site-specific indexers are local, not shipped
+## 6c. Indexer adapters are a public, pluggable interface
 
-The repository is public. Site-specific scraping code should not be part of
-what it distributes, and site-specific configuration should not be visible in
-a default install.
+The repository stays public. Rather than hiding site-specific code, the
+adapter boundary becomes a documented feature: the application ships the
+generic machinery, and each site is an adapter that anyone can write.
 
-- The application ships a **generic bridge interface** only: a Torznab-shaped
-  adapter contract (search, grab, health, source-status), its rate-limit and
-  circuit-breaker machinery, and the budget gate (P6/R4). That machinery is
-  general and is the part worth having in the open.
-- Concrete site adapters load at runtime from a local, untracked location
-  (a bridge directory under the data volume, configured per install). None are
-  bundled, and the repo carries an example adapter against a fake endpoint for
-  tests, not a real site.
-- The configuration UI shows a bridge's fields only when that bridge is
-  present locally. A default install shows no site-specific options at all.
-- Existing `ABB_*` settings keys migrate into that bridge's own local config
-  rather than remaining first-class application settings.
+### What the application ships
+- The **adapter contract** (below), documented and versioned.
+- The shared machinery every adapter needs and none should reimplement:
+  rate limiting, the circuit breaker, caching, retry policy, and the
+  per-upstream **budget gate** (P6/R4).
+- An **example adapter** that runs against a fake endpoint, used by the test
+  suite. No real site is bundled.
 
-Note on scope: removing a file changes what the repository distributes from
-that point on. It does not remove the file from git history, and it does not
-affect forks that already exist. If the objective is that the code is not
-distributed at all, that is a repository-visibility decision, separate from
-this architecture.
+### What an adapter is
+An adapter is an **out-of-process HTTP service** speaking a small Torznab-shaped
+contract. This is deliberate:
+
+- It is language-agnostic. An adapter can be written in Python, Go, TypeScript
+  or anything else, which is the point of an open adapter ecosystem.
+- It is already how the existing ABB bridge works, so this formalises what is
+  there rather than inventing a new mechanism.
+- It isolates failure. A wedged or slow adapter cannot take the host down, and
+  the host can mark it unhealthy independently.
+
+```
+GET  /manifest       -> id, name, version, config schema (typed fields)
+GET  /search?q=&limit=  -> releases (title, size, seeders, grab url, published)
+GET  /grab?id=       -> magnet or .torrent
+GET  /health         -> ok | degraded | down, with a reason
+GET  /source-status  -> live upstream check, for the UI's Test button
+```
+
+Rules on the contract:
+- An adapter **declares** its upstream cost (how many upstream calls one search
+  makes). The host enforces the ceiling on calls *to* the adapter; an adapter
+  that lies about its cost is a bug in that adapter.
+- An adapter **must not** return an empty success for an upstream failure
+  (R6). Failures are failures; `/health` and `/source-status` exist so the UI
+  can show the truth.
+- An adapter **does not** implement its own rate limiting. The host owns the
+  budget, in one place (P6).
+
+### Registration and configuration
+- Adapters are registered by URL in Settings → Indexers, exactly like any other
+  indexer, with Edit / **Test** / Delete.
+- The add dialog renders fields from the adapter's own `/manifest`, so the host
+  needs no knowledge of any particular site.
+- A default install ships with no adapters configured and shows no
+  site-specific settings.
+
+### ABB
+AudioBookBay becomes the first adapter, running as its own small service from
+its own repository. The `ABB_*` settings keys move into that adapter's config.
+`abb_bridge.py` leaves this repository's working tree.
+
+Scope note, recorded for honesty: removing the file changes what the repository
+distributes from that point on. It does not rewrite git history and does not
+reach the fork that already exists. Keeping the repo public is a deliberate
+choice made with that understood.
+
+Future option, not now: WebAssembly adapters would allow in-process sandboxed
+plugins. Out-of-process HTTP is chosen first because it is simpler, already
+proven here, and imposes no language on adapter authors.
 
 ## 7. Phases
 
