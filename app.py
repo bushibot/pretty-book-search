@@ -992,7 +992,28 @@ def create_request(req: RequestIn):
             INSERT INTO requests (requested_for, requested_by, book_type, source_id, ll_bookid, authorid, title, author, cover_url, release_date, status, created_at, updated_at, backend)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_id, book_type) DO UPDATE SET
-                requested_for=excluded.requested_for, requested_by=excluded.requested_by, updated_at=excluded.updated_at, backend=excluded.backend
+                -- Attribution is NOT last-writer-wins. The watchlist re-submits
+                -- every followed author's catalogue every 24h through this same
+                -- function, so a plain overwrite means a machine silently takes
+                -- credit for anything a person asked for, within a day, forever.
+                -- That is exactly what happened: 'Curse of the Phoenix' was
+                -- requested by hand and ended up stamped 'Watchlist: Dan Willis',
+                -- which made every count of human requests wrong.
+                -- Rule: a machine write never changes who asked. A human write
+                -- may claim a row whose owner is unknown ('Everyone', NULL) or a
+                -- machine, but never displaces an existing named person.
+                requested_by = CASE
+                    WHEN excluded.requested_by LIKE 'Watchlist:%' THEN requests.requested_by
+                    WHEN requests.requested_by IS NULL
+                      OR requests.requested_by = 'Everyone'
+                      OR requests.requested_by LIKE 'Watchlist:%' THEN excluded.requested_by
+                    ELSE requests.requested_by
+                END,
+                requested_for = CASE
+                    WHEN excluded.requested_by LIKE 'Watchlist:%' THEN requests.requested_for
+                    ELSE excluded.requested_for
+                END,
+                updated_at=excluded.updated_at, backend=excluded.backend
         """, (req.requested_for, req.requested_by, req.book_type, req.source_id, result.backend_ref, req.authorid, req.title, req.author,
               req.cover, req.release_date, result.status, now, now, active_backend.name))
         conn.commit()
