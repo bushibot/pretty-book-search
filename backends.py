@@ -40,6 +40,34 @@ def _normalize(s):
     return re.sub(r'[^a-z0-9]+', ' ', (s or '').lower()).strip()
 
 
+def release_in_future(release_date, today=None) -> bool:
+    """True only when `release_date` is definitely later than today.
+
+    Accepts a full ``YYYY-MM-DD``, a ``YYYY-MM``, or a bare ``YYYY``. The old
+    inline check was a raw string compare (``release_date[:10] > today``) which
+    silently mis-reads anything shorter than a full date: ``"2026"`` sorts
+    BEFORE ``"2026-12-29"``, so a book due later this year read as already out,
+    while ``"2027"`` happened to work. ShelfarrBackend.search_ebook stores
+    ``str(r.get("year"))``, so year-only values really do occur.
+
+    Partial values are widened to the EARLIEST day they could mean (``"2026"``
+    -> ``2026-01-01``). The two failure modes are not symmetric: wrongly
+    treating a released book as a preorder means we never look for it and the
+    household never gets it, whereas wrongly treating a preorder as released
+    only costs some searches. So this errs toward searching, and gates only
+    when the date cannot be anything but future.
+    """
+    rd = (release_date or "").strip()
+    if not rd:
+        return False
+    today = today or datetime.utcnow().strftime("%Y-%m-%d")
+    if len(rd) == 4:
+        rd = rd + "-01-01"
+    elif len(rd) == 7:
+        rd = rd + "-01"
+    return rd[:10] > today
+
+
 class NormalizedResult:
     """Common shape every backend's search_ebook() returns, regardless of
     the underlying catalog's own field names."""
@@ -267,7 +295,7 @@ class LLBackend(Backend):
             logger.warning(f"{ll_bookid} never appeared in LL's DB after addBook - marking wanted anyway in case it lands late")
 
         today = datetime.utcnow().strftime("%Y-%m-%d")
-        is_future_release = bool(release_date) and release_date != "0000" and release_date > today
+        is_future_release = release_in_future(release_date, today)
         target_status = "Skipped" if is_future_release else "Wanted"
 
         # LL defaults every newly-added book to Status=Skipped,
@@ -401,7 +429,7 @@ class LLBackend(Backend):
         then."""
         today = datetime.utcnow().strftime("%Y-%m-%d")
         due = [r for r in pending_rows if r["status"] == "submitted" and r["ll_bookid"]
-               and r["release_date"] and r["release_date"] != "0000" and r["release_date"] <= today]
+               and r["release_date"] and not release_in_future(r["release_date"], today)]
         if not due:
             return
         try:
@@ -590,7 +618,7 @@ class ShelfarrBackend(Backend):
                 continue
             # Not released yet: there's nothing to find, so re-searching
             # every 6h just burns indexer goodwill (AudioBookBay especially).
-            if row["release_date"] and row["release_date"][:10] > today:
+            if release_in_future(row["release_date"], today):
                 continue
             try:
                 data = self._api("GET", f"requests/{backend_ref}")

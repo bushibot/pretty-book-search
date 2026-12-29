@@ -710,7 +710,14 @@ def rss_wrapper(items: list[dict]) -> str:
 # 2026-11-06 on - ABB effectively unused for a month. Now: one ABB request per
 # search, a hard time budget, and detail pages only on grab.
 SEARCH_BUDGET_SEC = 45
-EMPTY_CACHE_TTL = 6 * 60 * 60
+# A book AudioBookBay does not have today is overwhelmingly unlikely to appear in six
+# hours, but at 6h every no-result book came back round four times a day, for ever - the
+# single biggest source of the continuous load that gets our exit IP tarpitted (measured
+# 2026-12-29: 136,802 of 138,831 searches since 12-05 returned nothing). 14 days still
+# re-checks a missing book ~26 times a year, which is ample for a back catalogue, and the
+# app's own dormant/revive trickle already handles the "did it show up yet" question on a
+# deliberate schedule.
+EMPTY_CACHE_TTL = 14 * 24 * 60 * 60
 
 
 @app.get("/api")
