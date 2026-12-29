@@ -771,20 +771,23 @@ def api(
     search_terms = q or f"{author} {title}".strip()
     deadline = time.time() + SEARCH_BUDGET_SEC
 
-    candidates, errored = [], False
+    candidates, errored, err_reason = [], False, ""
     for attempt in attempts:
         try:
             found = search_abb(attempt, limit=min(limit, 50), deadline=deadline)
         except BudgetExceeded:
             log.warning("search budget used up before %r - returning what we have, not caching", attempt)
             errored = True
+            err_reason = "AudioBookBay did not answer within the search budget"
             break
         except ABBPaused:
             errored = True
+            err_reason = "AudioBookBay unreachable - bridge circuit breaker is open"
             break
         except Exception as e:
             log.error("search failed for %r: %s", attempt, e)
             errored = True
+            err_reason = f"AudioBookBay request failed: {e.__class__.__name__}"
             continue
         relevant = filter_relevant(found, search_terms) if attempt else found
         if relevant:
@@ -811,6 +814,20 @@ def api(
             cache = _load_search_cache()
             cache[book_key] = {"checked_at": time.time(), "items": candidates}
             _save_search_cache(cache)
+
+    # A dead upstream has to LOOK dead. Returning an empty-but-valid feed here is exactly what
+    # let a 12-day ABB outage pass unnoticed (2026-12-17..28): Prowlarr saw a healthy indexer
+    # that simply found nothing, so it never entered failure backoff and raised no health
+    # warning, and Sonarr/Radarr/Shelfarr could not tell "not on ABB" from "ABB is down".
+    # Only 503 when we have NOTHING *and* we know why: a genuinely empty result set (ABB
+    # answered, no matches) must stay a 200, or every miss would look like an outage.
+    if errored and not candidates:
+        log.warning("q=%r -> 503 no service: %s", book_key, err_reason)
+        return Response(
+            content=f'<?xml version="1.0"?><error code="900" description="{_xml(err_reason)}"/>',
+            media_type="application/xml",
+            status_code=503,
+        )
     return respond(candidates)
 
 
