@@ -153,6 +153,50 @@ audiobook-bestsellers (NYT), cover proxy, users, request, my-requests,
 all-requests, follows CRUD, follows/check-now, settings/config.
 `follows/seed-from-ll` is **not** ported.
 
+## 6b. Configuration UI
+
+The settings surface should follow the conventions of the *arr applications, so
+that anyone who has configured Sonarr, Radarr or Prowlarr already knows how to
+drive this. Concretely:
+
+- Left-hand settings nav with the familiar sections: **Media Management,
+  Profiles, Indexers, Download Clients, Import Lists, Connect, General**.
+- Indexers and Download Clients as **lists of cards**, each with Edit / Test /
+  Delete, an explicit **Test** that reports a real round-trip result, and an
+  add dialog that asks only for that implementation's fields.
+- Quality/format profiles as first-class objects (preferred format, e.g. m4b
+  over mp3; minimum seeders; size bounds) rather than scattered settings rows.
+- Every setting that today lives only as a row in `settings` gets a typed
+  field, a default, a help string and validation.
+- Unsaved-changes guard and a visible save action, as the *arr apps have.
+
+This replaces the current single flat config page.
+
+## 6c. Site-specific indexers are local, not shipped
+
+The repository is public. Site-specific scraping code should not be part of
+what it distributes, and site-specific configuration should not be visible in
+a default install.
+
+- The application ships a **generic bridge interface** only: a Torznab-shaped
+  adapter contract (search, grab, health, source-status), its rate-limit and
+  circuit-breaker machinery, and the budget gate (P6/R4). That machinery is
+  general and is the part worth having in the open.
+- Concrete site adapters load at runtime from a local, untracked location
+  (a bridge directory under the data volume, configured per install). None are
+  bundled, and the repo carries an example adapter against a fake endpoint for
+  tests, not a real site.
+- The configuration UI shows a bridge's fields only when that bridge is
+  present locally. A default install shows no site-specific options at all.
+- Existing `ABB_*` settings keys migrate into that bridge's own local config
+  rather than remaining first-class application settings.
+
+Note on scope: removing a file changes what the repository distributes from
+that point on. It does not remove the file from git history, and it does not
+affect forks that already exist. If the objective is that the code is not
+distributed at all, that is a repository-visibility decision, separate from
+this architecture.
+
 ## 7. Phases
 
 - **Phase 0 — stop the bleeding.** DONE 2026-12-29: ABB indexer disabled,
